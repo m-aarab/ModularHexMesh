@@ -1,49 +1,22 @@
 #!/usr/bin/env python3
-"""Generate a legacy-compatible cylindrical HEX8 mesh from a TOML config.
+"""Generate a cylindrical HEX8 mesh (ASCII VTK) from a TOML config.
 
-This script is a clean refactor of the old custom generator and keeps the same
-core cross-section construction (square core + morphed cylindrical rings).
+Cross-section: an O-grid of a bulged square core and rings on straight spokes
+from the core boundary to the circle, extruded along the cylinder axis. See
+README.md for every config key and for how the mesh is built and tuned.
 
 Usage:
   python cylindricalMesh.py --config cylindricalMesh.example.toml
 
-Config format (TOML):
+Minimal config:
 
 [mesh]
-output_folder = "./output"
-output_filename = "cylinder.vtk"
-append_hmax = true
-
-rmax = 300.0
-length = 600.0
-length_axis = "z"  # one of: x, y, z
-
-# Set either a general mesh size or a manual angular resolution h.
-mesh_size = 10.0
-# h = 48
-
-# Optional legacy geometry controls:
-# rbase = 225.0
-# nr = 25
-# tune_transition = true # auto-tune square core and outer region for size uniformity
-# axis_start = 300.0 # optional override; default centers mesh around 0
-# shift = [0.0, 0.0, 0.0]
-
-# Axial discretization modes:
-# axial_mode = "legacy"       # default, reproduces old stacking behavior
-# axial_mode = "fixed_layers" # requires n_layers
-# axial_mode = "fixed_dz"     # requires dz
-# axial_mode = "mesh_size"    # uses mesh_size to set dz close to target
-# n_layers = 88
-# dz = 6.9
+rmax = 150.0
+length = 300.0
+mesh_size = 1.5
 
 [fields]
-write = true
-n1 = 1.4
-n2 = 1.0
-amax = 0.5
-amin = 0.02
-profile_radius = 1.0
+write = false
 """
 
 from __future__ import annotations
@@ -64,6 +37,14 @@ except ModuleNotFoundError:  # pragma: no cover
 			"TOML support requires Python 3.11+ (tomllib) or package 'tomli'."
 		) from exc
 
+
+# Cross-section defaults (resolution independent, see README "Tuning"):
+# bulge tan(15 deg)/2 makes the core corner 120 deg, so the three cells meeting there
+# all have 120-deg corners (worst scaled Jacobian sin 120 = 0.866, the topology's best).
+CORE_BULGE_DEFAULT = math.tan(math.radians(15.0)) / 2.0
+# Core half-width / rmax: within ~15 % of the best on max aspect ratio, size ratio and
+# size spread at once (least stretched cells at ~0.51, most uniform sizes at ~0.58).
+CORE_FRACTION_DEFAULT = 0.55
 
 Vec2f = Tuple[float, float]
 Vec3f = Tuple[float, float, float]
@@ -87,18 +68,11 @@ class MeshConfig:
 	rmax: float
 	mesh_size: float | None
 	uniformity_target_size: float
-	tuning_enabled: bool
-	rbase: float
 	h: int
 	nr: int
 	ntheta: int
 	nxy: int
-	circumferential_size: float
-	theta_inner_size: float
-	theta_outer_size: float
-	radial_size: float
-	square_size: float
-	transition_size: float
+	core_bulge: float
 	squaremax: float
 	length: float
 	length_axis: str
@@ -107,7 +81,6 @@ class MeshConfig:
 	axial_mode: str
 	n_layers: int
 	dz: float
-	legacy_target_dz: float | None
 
 
 def _get_first(mapping: Dict[str, object], keys: Iterable[str]) -> object | None:
@@ -214,136 +187,6 @@ def _derive_h_from_mesh_size(rmax: float, mesh_size: float) -> int:
 	return max(1, ntheta // 8)
 
 
-def _compute_squaremax(rmax: float, rbase: float, nr: int) -> float:
-	dr = (rmax - rbase) / nr
-	return (rbase - 2.0 * dr) / math.sqrt(2.0)
-
-
-def _transition_uniformity_objective(
-	square_size: float,
-	radial_size: float,
-	theta_inner_size: float,
-	theta_outer_size: float,
-	transition_size: float,
-	target_size: float,
-) -> float:
-	# Balance target-size matching with region-to-region uniformity.
-	e_square = (square_size - target_size) / target_size
-	e_radial = (radial_size - target_size) / target_size
-	e_theta_in = (theta_inner_size - target_size) / target_size
-	e_theta_out = (theta_outer_size - target_size) / target_size
-	e_transition = (transition_size - target_size) / target_size
-
-	u_square_radial = (square_size - radial_size) / target_size
-	u_square_theta = (square_size - theta_inner_size) / target_size
-	u_radial_theta = (radial_size - theta_inner_size) / target_size
-	u_theta_in_out = (theta_inner_size - theta_outer_size) / target_size
-	u_transition_radial = (transition_size - radial_size) / target_size
-	u_transition_theta = (transition_size - theta_inner_size) / target_size
-	u_transition_square = (transition_size - square_size) / target_size
-
-	fit_score = (
-		e_square * e_square
-		+ e_radial * e_radial
-		+ 0.8 * e_theta_in * e_theta_in
-		+ 0.6 * e_theta_out * e_theta_out
-		+ 1.8 * e_transition * e_transition
-	)
-
-	uniformity_score = (
-		u_square_radial * u_square_radial
-		+ u_square_theta * u_square_theta
-		+ u_radial_theta * u_radial_theta
-		+ 0.4 * u_theta_in_out * u_theta_in_out
-		+ 0.8 * u_transition_radial * u_transition_radial
-		+ 0.7 * u_transition_theta * u_transition_theta
-		+ 0.6 * u_transition_square * u_transition_square
-	)
-
-	return 0.5 * uniformity_score + 0.5 * fit_score
-
-
-def _tune_transition_region(
-	rmax: float,
-	nxy: int,
-	ntheta: int,
-	target_size: float,
-	rbase_hint: float | None,
-	nr_hint: int | None,
-) -> Tuple[float, int, float, float]:
-	if target_size <= 0.0:
-		raise ValueError("Uniformity target size must be > 0.")
-
-	max_nr = max(6, int(math.ceil(2.0 * rmax / target_size)))
-	max_nr = min(max_nr, 5000)
-
-	if nr_hint is not None:
-		nr_values: Sequence[int] = [nr_hint]
-	else:
-		# Avoid nr=1 in auto mode; it usually creates oversized transition quads.
-		nr_values = list(range(2, max_nr + 1))
-
-	best_obj: float | None = None
-	best_rbase = 0.0
-	best_nr = 0
-	best_square_size = 0.0
-	best_radial_size = 0.0
-
-	for nr in nr_values:
-		rbase_min = 2.0 * rmax / (nr + 2.0) + 1e-12
-		rbase_max = rmax - 1e-12
-		if rbase_min >= rbase_max:
-			continue
-
-		if rbase_hint is not None:
-			rbase_values: Sequence[float] = [rbase_hint]
-		else:
-			n_samples = 240
-			step = (rbase_max - rbase_min) / (n_samples - 1)
-			rbase_values = [rbase_min + i * step for i in range(n_samples)]
-
-		for rbase in rbase_values:
-			if rbase <= rbase_min or rbase >= rbase_max:
-				continue
-
-			radial_size = (rmax - rbase) / nr
-			theta_inner_size = 2.0 * math.pi * rbase / ntheta
-			theta_outer_size = 2.0 * math.pi * rmax / ntheta
-			squaremax = _compute_squaremax(rmax=rmax, rbase=rbase, nr=nr)
-			if squaremax <= 0.0:
-				continue
-
-			square_size = 2.0 * squaremax / nxy
-			transition_size = rbase - math.sqrt(2.0) * squaremax
-			obj = _transition_uniformity_objective(
-				square_size=square_size,
-				radial_size=radial_size,
-				theta_inner_size=theta_inner_size,
-				theta_outer_size=theta_outer_size,
-				transition_size=transition_size,
-				target_size=target_size,
-			)
-
-			if nr_hint is None:
-				# Mild regularization toward not-too-small radial partitioning.
-				obj += 0.05 / nr
-
-			if best_obj is None or obj < best_obj:
-				best_obj = obj
-				best_rbase = rbase
-				best_nr = nr
-				best_square_size = square_size
-				best_radial_size = radial_size
-
-	if best_obj is None:
-		raise ValueError(
-			"Could not find a valid transition tuning solution. "
-			"Adjust mesh_size/h/rbase/nr settings."
-		)
-
-	return best_rbase, best_nr, best_square_size, best_radial_size
-
-
 def _parse_fields(raw: Dict[str, object]) -> FieldConfig:
 	fields_cfg = raw.get("fields", {})
 	if fields_cfg is None:
@@ -417,61 +260,28 @@ def _parse_mesh(config_path: Path, raw: Dict[str, object]) -> MeshConfig:
 	circumferential_size = (2.0 * math.pi * rmax) / ntheta
 	uniformity_target_size = mesh_size if mesh_size is not None else circumferential_size
 
-	rbase_raw = _get_first(mesh_cfg, ("rbase", "inner_radius", "transition_radius"))
-	rbase_value = None if rbase_raw is None else _parse_positive_float(rbase_raw, "mesh.rbase")
-	if rbase_value is not None and rbase_value >= rmax:
-		raise ValueError("mesh.rbase must be < mesh.rmax.")
+	core_fraction_raw = _get_first(mesh_cfg, ("core_fraction",))
+	core_fraction = (
+		CORE_FRACTION_DEFAULT
+		if core_fraction_raw is None
+		else _parse_positive_float(core_fraction_raw, "mesh.core_fraction")
+	)
+	core_bulge_raw = _get_first(mesh_cfg, ("core_bulge",))
+	core_bulge = CORE_BULGE_DEFAULT if core_bulge_raw is None else float(core_bulge_raw)
+	if core_bulge < 0.0:
+		raise ValueError("mesh.core_bulge must be >= 0.")
+	if core_fraction * max(math.sqrt(2.0), 1.0 + core_bulge) >= 1.0:
+		raise ValueError("mesh.core_fraction too large: the square core must fit inside rmax.")
+	squaremax = core_fraction * rmax
 
 	nr_raw = _get_first(mesh_cfg, ("nr", "n_radial"))
-	nr_value = None if nr_raw is None else _parse_positive_int(nr_raw, "mesh.nr")
-
-	tune_transition_raw = _get_first(
-		mesh_cfg,
-		("tune_transition", "tune_uniformity", "auto_tune_regions"),
-	)
-	if tune_transition_raw is None:
-		tuning_enabled = rbase_value is None or nr_value is None
+	if nr_raw is None:
+		# The annulus has nr + 1 layers; size them so the radial step along the mid-side
+		# spoke (the longest spoke) is close to the target at every resolution.
+		layers = int(round((rmax - squaremax * (1.0 + core_bulge)) / uniformity_target_size))
+		nr = max(1, layers - 1)
 	else:
-		tuning_enabled = bool(tune_transition_raw)
-
-	if tuning_enabled:
-		rbase, nr, square_size, radial_size = _tune_transition_region(
-			rmax=rmax,
-			nxy=nxy,
-			ntheta=ntheta,
-			target_size=uniformity_target_size,
-			rbase_hint=rbase_value,
-			nr_hint=nr_value,
-		)
-	else:
-		rbase_default = rmax / 3.0 * 2.25
-		rbase = rbase_default if rbase_value is None else rbase_value
-		if nr_value is None:
-			if mesh_size is not None:
-				nr = max(1, int(round((rmax - rbase) / mesh_size)))
-			else:
-				nr = h // 2 + 1
-		else:
-			nr = nr_value
-
-		radial_size = (rmax - rbase) / nr
-		squaremax_tmp = _compute_squaremax(rmax=rmax, rbase=rbase, nr=nr)
-		if squaremax_tmp <= 0.0:
-			raise ValueError(
-				"Invalid geometry: computed square core half-width is <= 0. "
-				"Adjust rbase, rmax, or nr."
-			)
-		square_size = 2.0 * squaremax_tmp / nxy
-
-	squaremax = _compute_squaremax(rmax=rmax, rbase=rbase, nr=nr)
-	if squaremax <= 0.0:
-		raise ValueError(
-			"Invalid geometry: computed square core half-width is <= 0. "
-			"Adjust rbase, rmax, or nr."
-		)
-	theta_outer_size = circumferential_size
-	theta_inner_size = 2.0 * math.pi * rbase / ntheta
-	transition_size = rbase - math.sqrt(2.0) * squaremax
+		nr = _parse_positive_int(nr_raw, "mesh.nr")
 
 	length_axis = _parse_length_axis(
 		_get_first(mesh_cfg, ("length_axis", "axis", "cylinder_axis"))
@@ -482,26 +292,11 @@ def _parse_mesh(config_path: Path, raw: Dict[str, object]) -> MeshConfig:
 
 	shift = _parse_vec3(_get_first(mesh_cfg, ("shift", "origin_shift", "offset")), "mesh.shift", (0.0, 0.0, 0.0))
 
-	axial_mode_raw = _get_first(mesh_cfg, ("axial_mode", "z_mode"))
-	if axial_mode_raw is None:
-		axial_mode = "mesh_size" if mesh_size is not None else "legacy"
-	else:
-		axial_mode = str(axial_mode_raw).strip().lower()
-	legacy_target_dz: float | None = None
-
-	if axial_mode == "legacy":
-		target_dz_raw = _get_first(mesh_cfg, ("target_dz", "legacy_target_dz"))
-		if target_dz_raw is None:
-			legacy_target_dz = rmax / (h + 1 + nr) * 1.5
-		else:
-			legacy_target_dz = _parse_positive_float(target_dz_raw, "mesh.target_dz")
-		blocks = int(length // legacy_target_dz)
-		if blocks <= 0:
-			raise ValueError(
-				"Legacy axial mode computed zero blocks. Increase mesh.length or decrease target_dz."
-			)
-		dz = length / blocks
-		n_layers = blocks + 1
+	axial_mode = str(_get_first(mesh_cfg, ("axial_mode", "z_mode")) or "mesh_size").strip().lower()
+	if axial_mode == "mesh_size":
+		# Target size: mesh_size, or the rim cell size when only h is given.
+		n_layers = max(1, int(round(length / uniformity_target_size)))
+		dz = length / n_layers
 	elif axial_mode == "fixed_layers":
 		n_layers_raw = _get_first(mesh_cfg, ("n_layers", "layers", "nz"))
 		if n_layers_raw is None:
@@ -515,14 +310,9 @@ def _parse_mesh(config_path: Path, raw: Dict[str, object]) -> MeshConfig:
 		dz_in = _parse_positive_float(dz_raw, "mesh.dz")
 		n_layers = max(1, int(math.ceil(length / dz_in)))
 		dz = length / n_layers
-	elif axial_mode == "mesh_size":
-		if mesh_size is None:
-			raise ValueError("mesh.mesh_size is required for axial_mode='mesh_size'.")
-		n_layers = max(1, int(round(length / mesh_size)))
-		dz = length / n_layers
 	else:
 		raise ValueError(
-			"mesh.axial_mode must be one of: 'legacy', 'fixed_layers', 'fixed_dz', 'mesh_size'."
+			"mesh.axial_mode must be one of: 'mesh_size', 'fixed_layers', 'fixed_dz'."
 		)
 
 	return MeshConfig(
@@ -531,18 +321,11 @@ def _parse_mesh(config_path: Path, raw: Dict[str, object]) -> MeshConfig:
 		rmax=rmax,
 		mesh_size=mesh_size,
 		uniformity_target_size=uniformity_target_size,
-		tuning_enabled=tuning_enabled,
-		rbase=rbase,
 		h=h,
 		nr=nr,
 		ntheta=ntheta,
 		nxy=nxy,
-		circumferential_size=circumferential_size,
-		theta_inner_size=theta_inner_size,
-		theta_outer_size=theta_outer_size,
-		radial_size=radial_size,
-		square_size=square_size,
-		transition_size=transition_size,
+		core_bulge=core_bulge,
 		squaremax=squaremax,
 		length=length,
 		length_axis=length_axis,
@@ -551,7 +334,6 @@ def _parse_mesh(config_path: Path, raw: Dict[str, object]) -> MeshConfig:
 		axial_mode=axial_mode,
 		n_layers=n_layers,
 		dz=dz,
-		legacy_target_dz=legacy_target_dz,
 	)
 
 
@@ -572,70 +354,41 @@ def _radial_distance_for_axis(x: float, y: float, z: float, axis: str) -> float:
 	return math.hypot(x, z)
 
 
-def _build_ring_points(
-	rmax: float,
-	rbase: float,
-	nr: int,
-	ntheta: int,
-	squaremax: float,
-) -> List[Vec2f]:
+def _build_spoke_ring_points(boundary_pts: Sequence[Vec2f], rmax: float, nr: int) -> List[Vec2f]:
+	"""Rings on straight spokes from each core-boundary node to its circle node.
+
+	Ring k (k = 0..nr) sits at t = (k+1)/(nr+1) along the spoke
+	B_j -> O_j = rmax*(cos, sin)(2*pi*j/ntheta), so the inner rings follow the
+	core's node spacing and the outer ring is the circle. boundary_pts must start
+	at theta = 0 and run counter-clockwise (the _build_boundary_order order).
+	"""
+	ntheta = len(boundary_pts)
+	outer = [
+		(rmax * math.cos(2.0 * math.pi * j / ntheta), rmax * math.sin(2.0 * math.pi * j / ntheta))
+		for j in range(ntheta)
+	]
 	points: List[Vec2f] = []
-	dr = (rmax - rbase) / nr
-	quarter = ntheta // 4
-	half_quarter = quarter // 2
-
-	for i in range(nr + 1):
-		r = rbase + i * (rmax - rbase) / nr
-		fac = i / nr
-		for j in range(ntheta):
-			theta = j / ntheta * 2.0 * math.pi
-			is_corner = (j % quarter) == half_quarter
-
-			theta_shift = theta + math.pi / 4.0
-			if theta_shift < 0.0:
-				theta_shift += 2.0 * math.pi
-			if theta_shift > 2.0 * math.pi:
-				theta_shift -= 2.0 * math.pi
-
-			if is_corner:
-				x_morph = (r - dr) * math.cos(theta)
-				y_morph = (r - dr) * math.sin(theta)
-			elif theta_shift < math.pi / 2.0:
-				x_morph = r / math.sqrt(2.0)
-				y0 = r * math.sin(theta)
-				y1 = -squaremax + theta_shift * 2.0 / math.pi * squaremax * 2.0
-				y_morph = 0.5 * y0 + 0.5 * y1
-			elif theta_shift < math.pi:
-				x0 = r * math.cos(theta)
-				x1 = squaremax - (theta_shift - math.pi / 2.0) * 2.0 / math.pi * squaremax * 2.0
-				x_morph = 0.5 * x0 + 0.5 * x1
-				y_morph = r / math.sqrt(2.0)
-			elif theta_shift < 1.5 * math.pi:
-				x_morph = -r / math.sqrt(2.0)
-				y0 = r * math.sin(theta)
-				y1 = squaremax - (theta_shift - math.pi) * 2.0 / math.pi * squaremax * 2.0
-				y_morph = 0.5 * y0 + 0.5 * y1
-			else:
-				x0 = r * math.cos(theta)
-				x1 = -squaremax + (theta_shift - 1.5 * math.pi) * 2.0 / math.pi * squaremax * 2.0
-				x_morph = 0.5 * x0 + 0.5 * x1
-				y_morph = -r / math.sqrt(2.0)
-
-			xc = r * math.cos(theta)
-			yc = r * math.sin(theta)
-			x = xc * fac + x_morph * (1.0 - fac)
-			y = yc * fac + y_morph * (1.0 - fac)
-			points.append((x, y))
-
+	for k in range(nr + 1):
+		t = (k + 1) / (nr + 1)
+		for (bx, by), (ox, oy) in zip(boundary_pts, outer):
+			points.append((bx + t * (ox - bx), by + t * (oy - by)))
 	return points
 
 
-def _build_square_points(squaremax: float, nxy: int) -> List[Vec2f]:
+def _build_square_points(squaremax: float, nxy: int, bulge: float = 0.0) -> List[Vec2f]:
+	"""Square core grid; bulge > 0 bows each edge outward by bulge*squaremax at mid-side.
+
+	A parabolic bow x = u*s*(1 + b*(1 - v^2)) opens the core corner angle to
+	90 + 2*atan(2b) degrees, which relieves the 135-degree angles of the two ring
+	cells meeting at each corner.
+	"""
 	points: List[Vec2f] = []
 	for i in range(nxy + 1):
-		x = -squaremax + i / nxy * 2.0 * squaremax
+		u = -1.0 + 2.0 * i / nxy
 		for j in range(nxy + 1):
-			y = -squaremax + j / nxy * 2.0 * squaremax
+			v = -1.0 + 2.0 * j / nxy
+			x = u * squaremax * (1.0 + bulge * (1.0 - v * v))
+			y = v * squaremax * (1.0 + bulge * (1.0 - u * u))
 			points.append((x, y))
 	return points
 
@@ -723,6 +476,55 @@ def _compute_hmax(points2d: Sequence[Vec2f], quads: Sequence[Quad], dz: float) -
 	return max(math.sqrt(max_sq), abs(dz))
 
 
+def _cross_section_quality(
+	points2d: Sequence[Vec2f], quads: Sequence[Quad], target_size: float
+) -> Dict[str, float]:
+	"""Measured quad quality: scaled Jacobian, aspect ratio and cell size (sqrt(area)).
+
+	Uniformity (size_min, size_max, size_cv) is relative to the mean cell size;
+	size_mean is the mean relative to the target size.
+	"""
+	sj_min = 1.0
+	sj_sum = 0.0
+	ar_max = 1.0
+	sizes: List[float] = []
+	for q in quads:
+		pts = [points2d[i] for i in q]
+		lengths = []
+		corner_sj = []
+		area2 = 0.0
+		for k in range(4):
+			px, py = pts[k]
+			nx, ny = pts[(k + 1) % 4]
+			bx, by = pts[k - 1]
+			ex, ey = nx - px, ny - py
+			fx, fy = bx - px, by - py
+			le, lf = math.hypot(ex, ey), math.hypot(fx, fy)
+			corner_sj.append((ex * fy - ey * fx) / (le * lf))
+			lengths.append(le)
+			area2 += px * ny - nx * py
+		# The builder winds all quads the same way; take the first quad's winding as
+		# reference so an inverted quad shows up as negative.
+		if not sizes:
+			winding = 1.0 if area2 > 0.0 else -1.0
+		quad_sj = min(winding * s for s in corner_sj)
+		sj_min = min(sj_min, quad_sj)
+		sj_sum += quad_sj
+		ar_max = max(ar_max, max(lengths) / min(lengths))
+		sizes.append(math.sqrt(0.5 * abs(area2)))
+	mean = sum(sizes) / len(sizes)
+	cv = math.sqrt(sum((s - mean) ** 2 for s in sizes) / len(sizes)) / mean
+	return {
+		"sj_min": sj_min,
+		"sj_mean": sj_sum / len(quads),
+		"aspect_max": ar_max,
+		"size_min": min(sizes) / mean,
+		"size_mean": mean / target_size,
+		"size_max": max(sizes) / mean,
+		"size_cv": cv,
+	}
+
+
 def _hex_sign(p0: Vec3f, p1: Vec3f, p3: Vec3f, p4: Vec3f) -> float:
 	v1 = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
 	v2 = (p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2])
@@ -751,7 +553,7 @@ def _select_hex_order(points2d: Sequence[Vec2f], quads: Sequence[Quad], z_levels
 	return "bottom_top"
 
 
-def _legacy_profile_value(r: float, high: float, low: float, profile_radius: float) -> float:
+def _profile_value(r: float, high: float, low: float, profile_radius: float) -> float:
 	delta = 0.5 * (1.0 - (low / high) ** 2)
 	value_under_sqrt = high * high * (1.0 - 2.0 * delta * (r / profile_radius) ** 2)
 	low_sq = low * low
@@ -782,7 +584,7 @@ def _write_vtk(
 	out_path.parent.mkdir(parents=True, exist_ok=True)
 	with out_path.open("w", encoding="utf-8") as f:
 		f.write("# vtk DataFile Version 3.0\n")
-		f.write("MIRAGE cylindrical HEX8 mesh\n")
+		f.write("cylindrical HEX8 mesh\n")
 		f.write("ASCII\n")
 		f.write("DATASET UNSTRUCTURED_GRID\n")
 
@@ -837,7 +639,7 @@ def _write_vtk(
 					gy += sy
 					gz += sz
 					r = _radial_distance_for_axis(gx, gy, gz, length_axis)
-					n_value = _legacy_profile_value(
+					n_value = _profile_value(
 						r=r,
 						high=fields.n1,
 						low=fields.n2,
@@ -854,13 +656,29 @@ def _write_vtk(
 					gy += sy
 					gz += sz
 					r = _radial_distance_for_axis(gx, gy, gz, length_axis)
-					a_value = _legacy_profile_value(
+					a_value = _profile_value(
 						r=r,
 						high=fields.amax,
 						low=fields.amin,
 						profile_radius=fields.profile_radius,
 					)
 					f.write(f"{a_value:.16g}\n")
+
+
+def _build_cross_section(mesh_cfg: MeshConfig) -> Tuple[List[Vec2f], List[Quad]]:
+	square_points = _build_square_points(mesh_cfg.squaremax, mesh_cfg.nxy, mesh_cfg.core_bulge)
+	boundary_order = _build_boundary_order(mesh_cfg.nxy)
+	ring_points = _build_spoke_ring_points(
+		[square_points[i] for i in boundary_order], mesh_cfg.rmax, mesh_cfg.nr
+	)
+	quads = _build_cross_section_quads(
+		nxy=mesh_cfg.nxy,
+		nr=mesh_cfg.nr,
+		ntheta=mesh_cfg.ntheta,
+		boundary_order=boundary_order,
+		n_square_nodes=len(square_points),
+	)
+	return square_points + ring_points, quads
 
 
 def _format_vec3(v: Sequence[float]) -> str:
@@ -886,7 +704,7 @@ def _load_config(config_path: Path) -> Tuple[MeshConfig, FieldConfig]:
 def main() -> None:
 	parser = argparse.ArgumentParser(
 		description=(
-			"Generate a legacy-compatible cylindrical VTK mesh with HEX8 elements "
+			"Generate a cylindrical HEX8 mesh (ASCII VTK) "
 			"from a TOML config file."
 		)
 	)
@@ -903,27 +721,11 @@ def main() -> None:
 	except ValueError as exc:
 		raise SystemExit(f"Invalid config: {exc}") from exc
 
-	square_points = _build_square_points(mesh_cfg.squaremax, mesh_cfg.nxy)
-	ring_points = _build_ring_points(
-		rmax=mesh_cfg.rmax,
-		rbase=mesh_cfg.rbase,
-		nr=mesh_cfg.nr,
-		ntheta=mesh_cfg.ntheta,
-		squaremax=mesh_cfg.squaremax,
-	)
-
-	points2d = square_points + ring_points
-	boundary_order = _build_boundary_order(mesh_cfg.nxy)
-	quads = _build_cross_section_quads(
-		nxy=mesh_cfg.nxy,
-		nr=mesh_cfg.nr,
-		ntheta=mesh_cfg.ntheta,
-		boundary_order=boundary_order,
-		n_square_nodes=len(square_points),
-	)
+	points2d, quads = _build_cross_section(mesh_cfg)
 	z_levels = _build_z_levels(mesh_cfg.axis_start, mesh_cfg.dz, mesh_cfg.n_layers)
 
 	hmax = _compute_hmax(points2d, quads, mesh_cfg.dz)
+	quality = _cross_section_quality(points2d, quads, mesh_cfg.uniformity_target_size)
 	out_path = _append_hmax_to_filename(mesh_cfg.out_base_path, hmax) if mesh_cfg.append_hmax else mesh_cfg.out_base_path
 
 	_write_vtk(
@@ -942,26 +744,28 @@ def main() -> None:
 	print("Generated cylindrical HEX8 VTK mesh")
 	print(f"  output            : {out_path}")
 	print(f"  rmax              : {mesh_cfg.rmax:.12g}")
-	print(f"  rbase             : {mesh_cfg.rbase:.12g}")
+	print(f"  core_fraction     : {mesh_cfg.squaremax / mesh_cfg.rmax:.6g}")
+	print(f"  core_bulge        : {mesh_cfg.core_bulge:.6g}")
 	if mesh_cfg.mesh_size is not None:
 		print(f"  mesh_size target  : {mesh_cfg.mesh_size:.12g}")
 	print(f"  h                 : {mesh_cfg.h}")
 	print(f"  nr                : {mesh_cfg.nr}")
 	print(f"  ntheta            : {mesh_cfg.ntheta}")
 	print(f"  nxy               : {mesh_cfg.nxy}")
-	print(f"  uniformity target : {mesh_cfg.uniformity_target_size:.12g}")
-	print(f"  transition tuned  : {mesh_cfg.tuning_enabled}")
-	print(f"  ds theta_outer    : {mesh_cfg.theta_outer_size:.12g}")
-	print(f"  ds theta_inner    : {mesh_cfg.theta_inner_size:.12g}")
-	print(f"  ds circumferential: {mesh_cfg.circumferential_size:.12g}")
-	print(f"  ds square         : {mesh_cfg.square_size:.12g}")
-	print(f"  dr radial         : {mesh_cfg.radial_size:.12g}")
-	print(f"  transition size   : {mesh_cfg.transition_size:.12g}")
 	print(f"  squaremax         : {mesh_cfg.squaremax:.12g}")
+	print("  quality (cross-section):")
+	print(f"    scaled Jacobian : min {quality['sj_min']:.3f}  mean {quality['sj_mean']:.3f}  (1 = square)")
+	print(f"    aspect ratio max: {quality['aspect_max']:.3f}")
+	print(
+		f"    mean cell size  : {quality['size_mean']:.3f} x target"
+		f" ({mesh_cfg.uniformity_target_size:.6g})"
+	)
+	print(
+		f"    size uniformity : min {quality['size_min']:.3f}  max {quality['size_max']:.3f}"
+		f" x mean  CV {quality['size_cv']:.3f}"
+	)
 	print(f"  length_axis       : {mesh_cfg.length_axis}")
 	print(f"  axial_mode        : {mesh_cfg.axial_mode}")
-	if mesh_cfg.legacy_target_dz is not None:
-		print(f"  legacy_target_dz  : {mesh_cfg.legacy_target_dz:.12g}")
 	print(f"  axis_start        : {mesh_cfg.axis_start:.12g}")
 	print(f"  n_layers          : {mesh_cfg.n_layers}")
 	print(f"  dz                : {mesh_cfg.dz:.12g}")
